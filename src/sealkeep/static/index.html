@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sealkeep · operator console</title>
+<style>
+  :root {
+    --bg: #0f1215; --panel: #161b20; --line: #262e36; --ink: #e6e1d6; --muted: #8b949c;
+    --brass: #c9a227; --ok: #5fb37a; --bad: #d8644f; --warn: #d9a441;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--mono); }
+  header { display: flex; align-items: center; gap: 16px; padding: 20px 28px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; letter-spacing: .18em; text-transform: uppercase; margin: 0; }
+  header h1 span { color: var(--brass); }
+  #state { margin-left: auto; padding: 4px 12px; border: 1px solid currentColor; letter-spacing: .12em; text-transform: uppercase; font-size: 12px; }
+  main { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--line); }
+  section { background: var(--panel); padding: 22px 26px; min-height: 180px; }
+  h2 { font-size: 11px; letter-spacing: .2em; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; font-weight: 500; }
+  .dial { display: flex; gap: 8px; margin: 10px 0 16px; }
+  .pip { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--line); }
+  .pip.on { border-color: var(--brass); background: radial-gradient(circle, var(--brass) 35%, transparent 40%); }
+  input { width: 100%; background: var(--bg); color: var(--ink); border: 1px solid var(--line); padding: 9px 10px; font: inherit; }
+  input:focus { outline: 1px solid var(--brass); }
+  button { background: transparent; color: var(--brass); border: 1px solid var(--brass); padding: 7px 14px; font: inherit; cursor: pointer; margin-top: 10px; }
+  button:hover { background: var(--brass); color: var(--bg); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 400; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .muted { color: var(--muted); }
+  .big { font-size: 28px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } section { grid-column: auto !important; } }
+  #msg { padding: 8px 28px; min-height: 20px; color: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>◉</span> sealkeep</h1>
+  <div class="muted" id="version"></div>
+  <div id="state">…</div>
+</header>
+<div id="msg"></div>
+<main>
+  <section>
+    <h2>Seal</h2>
+    <div id="threshold" class="muted"></div>
+    <div class="dial" id="dial"></div>
+    <form id="unseal-form">
+      <input id="share" placeholder="unseal key share (base64)" autocomplete="off">
+      <button type="submit">Submit share</button>
+      <button type="button" id="reset">Reset progress</button>
+    </form>
+  </section>
+  <section>
+    <h2>Session</h2>
+    <input id="token" type="password" placeholder="token (sk.…)" autocomplete="off">
+    <button id="signin">Use token</button>
+    <div id="whoami" class="muted" style="margin-top:12px"></div>
+  </section>
+  <section>
+    <h2>Barrier keyring</h2>
+    <div id="keyring" class="muted">sign in to view</div>
+    <button id="seal-btn">Seal now</button>
+  </section>
+  <section>
+    <h2>Audit chain</h2>
+    <div id="audit" class="muted">sign in to verify</div>
+    <button id="verify">Verify chain</button>
+    <table id="tail"></table>
+  </section>
+  <section style="grid-column: span 2">
+    <h2>Leases</h2>
+    <table id="leases"><tr><td class="muted">sign in to list leases</td></tr></table>
+  </section>
+</main>
+<script>
+  let token = "";
+  try { token = sessionStorage.getItem("sealkeep-token") || ""; } catch (e) { token = ""; }
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const say = (text) => { $("msg").textContent = text || ""; };
+
+  async function api(method, path, body) {
+    const res = await fetch("/v1/" + path, {
+      method, headers: { "Content-Type": "application/json", ...(token ? { "X-Sealkeep-Token": token } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 204) return null;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.errors || [res.statusText]).join("; "));
+    return data;
+  }
+
+  async function refreshSeal() {
+    const s = await api("GET", "sys/seal-status");
+    const state = $("state");
+    state.textContent = !s.initialized ? "uninitialized" : s.sealed ? "sealed" : "unsealed";
+    state.className = !s.initialized ? "warn" : s.sealed ? "bad" : "ok";
+    $("threshold").textContent = s.initialized ? `${s.t} of ${s.n} shares required` : "run `sealkeep operator init`";
+    const pips = [];
+    for (let i = 0; i < s.t; i++) pips.push(`<div class="pip ${(!s.sealed || i < s.progress) ? "on" : ""}"></div>`);
+    $("dial").innerHTML = pips.join("");
+    $("unseal-form").style.display = s.sealed && s.initialized ? "" : "none";
+    return s;
+  }
+
+  async function refreshAuthed() {
+    if (!token) return;
+    try {
+      const me = await api("GET", "auth/token/lookup-self");
+      $("whoami").innerHTML = `${esc(me.data.display_name)} · policies: ${esc(me.data.policies.join(", "))}<br>ttl: ${me.data.ttl ?? "∞"}`;
+    } catch (e) { $("whoami").textContent = e.message; return; }
+    try {
+      const k = await api("GET", "sys/key-status");
+      $("keyring").innerHTML = `<div class="big">term ${k.term}</div>installed ${esc(k.install_time)}<br>readable terms: ${k.terms.join(", ")}`;
+    } catch (e) { $("keyring").textContent = e.message; }
+    try {
+      const l = await api("GET", "sys/leases");
+      const rows = l.data.leases.map((x) => `<tr><td>${esc(x.id)}</td><td class="${x.state === "active" ? "ok" : "bad"}">${esc(x.state)}</td><td>${x.ttl}s</td><td>${x.attempts}</td><td class="muted">${esc(x.last_error || "")}</td></tr>`);
+      $("leases").innerHTML = `<tr><th>lease</th><th>state</th><th>ttl</th><th>attempts</th><th>last error</th></tr>` + (rows.join("") || `<tr><td class="muted" colspan="5">no leases</td></tr>`);
+    } catch (e) { $("leases").innerHTML = `<tr><td class="muted">${esc(e.message)}</td></tr>`; }
+    try {
+      const t = await api("GET", "sys/audit/tail?limit=8");
+      $("tail").innerHTML = t.data.entries.map((e) => `<tr><td class="muted">#${e.seq}</td><td>${esc(e.type)}</td><td>${esc(e.method || e.status)}</td><td>${esc(e.path || "")}</td></tr>`).join("");
+    } catch (e) { $("tail").innerHTML = ""; }
+  }
+
+  $("unseal-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try { await api("POST", "sys/unseal", { key: $("share").value.trim() }); say(""); }
+    catch (e) { say(e.message); }
+    $("share").value = "";
+    await refreshSeal(); await refreshAuthed();
+  });
+  $("reset").addEventListener("click", async () => { await api("POST", "sys/unseal", { reset: true }); refreshSeal(); });
+  $("signin").addEventListener("click", async () => {
+    token = $("token").value.trim();
+    try { sessionStorage.setItem("sealkeep-token", token); } catch (e) { /* storage unavailable */ }
+    $("token").value = ""; refreshAuthed();
+  });
+  $("seal-btn").addEventListener("click", async () => {
+    try { await api("POST", "sys/seal"); say("sealed"); } catch (e) { say(e.message); }
+    refreshSeal();
+  });
+  $("verify").addEventListener("click", async () => {
+    try {
+      const v = (await api("GET", "sys/audit/verify")).data;
+      $("audit").innerHTML = v.ok
+        ? `<span class="ok big">intact</span><br>${v.checked} entries · head ${esc(v.head.slice(0, 16))}…`
+        : `<span class="bad big">broken at #${v.first_bad_seq}</span><br>${esc(v.reason)}`;
+    } catch (e) { $("audit").textContent = e.message; }
+  });
+
+  fetch("/v1/sys/health").then((r) => r.json()).then((h) => { $("version").textContent = "v" + h.version; });
+  refreshSeal().then(refreshAuthed);
+  setInterval(refreshSeal, 4000);
+</script>
+</body>
+</html>
